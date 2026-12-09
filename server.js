@@ -1,0 +1,1365 @@
+const express = require('express');
+const zlib = require('zlib');
+const app = express();
+
+const PORT = process.env.PORT || 3000;
+const PANEL_PASS =
+  process.env.PANEL_PASS ||
+  'SWKHSMPQRVWXYZMAPKQRXTVWXMATR12345678910100010101025';
+
+app.use(express.json({ limit: '100mb' }));
+
+const crcTable = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  const combined = Buffer.concat([typeBuf, data]);
+  crcBuf.writeUInt32BE(crc32(combined), 0);
+  return Buffer.concat([lenBuf, combined, crcBuf]);
+}
+
+function createBrandIconPng(size) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const rowLen = 1 + size * 3;
+  const raw = Buffer.alloc(rowLen * size);
+  const center = size / 2;
+  const outerR = size * 0.42;
+  const innerR = size * 0.34;
+
+  // Play triangle bounds (pointing right)
+  const triLeft = size * 0.41;
+  const triRight = size * 0.64;
+  const triTop = size * 0.34;
+  const triBottom = size * 0.66;
+  const triMidY = size * 0.5;
+
+  for (let y = 0; y < size; y++) {
+    const start = y * rowLen;
+    raw[start] = 0;
+    for (let x = 0; x < size; x++) {
+      const idx = start + 1 + x * 3;
+      const dx = x + 0.5 - center;
+      const dy = y + 0.5 - center;
+      const dist = Math.hypot(dx, dy);
+
+      // Default dark background (#09090b)
+      let r = 9;
+      let g = 9;
+      let b = 11;
+
+      // Outer gold/amber ring
+      if (dist <= outerR && dist >= innerR) {
+        r = 245;
+        g = 158;
+        b = 11;
+      } else if (dist < innerR) {
+        // Inner dark badge
+        r = 24;
+        g = 24;
+        b = 27;
+
+        // Triangle play icon inside
+        if (x >= triLeft && x <= triRight && y >= triTop && y <= triBottom) {
+          const t = (x - triLeft) / (triRight - triLeft);
+          const halfH = ((triBottom - triTop) * 0.5) * t;
+          if (Math.abs(y - triMidY) <= halfH) {
+            r = 250;
+            g = 204;
+            b = 21;
+          }
+        }
+      }
+
+      raw[idx] = r;
+      raw[idx + 1] = g;
+      raw[idx + 2] = b;
+    }
+  }
+
+  const idat = zlib.deflateSync(raw);
+  return Buffer.concat([
+    sig,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0))
+  ]);
+}
+
+const icon192Buffer = createBrandIconPng(192);
+const icon512Buffer = createBrandIconPng(512);
+
+let posts = [
+  {
+    id: '1',
+    creator: 'mazaoriginals',
+    tag: 'Hindi Dubbed',
+    title: 'Part 1 - Reel Clip',
+    caption: 'Auto-next video and phone volume control enabled.',
+    videoUrl: '',
+    likes: 0,
+    comments: [],
+    createdAt: new Date().toISOString()
+  },
+  {
+    id: '2',
+    creator: 'mazaoriginals',
+    tag: 'Hindi Dubbed',
+    title: 'Part 2 - Next Reel',
+    caption: 'Automatically moves to the next video when current finishes.',
+    videoUrl: '',
+    likes: 0,
+    comments: [],
+    createdAt: new Date().toISOString()
+  }
+];
+
+function findPostById(id) {
+  const target = String(id == null ? '' : id).trim();
+  if (!target) return null;
+  return posts.find((item) => String(item.id).trim() === target) || null;
+}
+
+app.get('/health', (req, res) => {
+  res.status(200).json({ ok: true, service: 'Maza-app' });
+});
+
+app.get('/icon-192.png', (req, res) => {
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+  res.status(200).send(icon192Buffer);
+});
+
+app.get('/icon-512.png', (req, res) => {
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+  res.status(200).send(icon512Buffer);
+});
+
+app.get('/manifest.json', (req, res) => {
+  res.setHeader('Content-Type', 'application/manifest+json');
+  res.json({
+    id: '/',
+    name: 'Maza App',
+    short_name: 'Maza App',
+    description: 'Maza App video reels feed',
+    start_url: '/',
+    display: 'standalone',
+    orientation: 'portrait',
+    background_color: '#09090b',
+    theme_color: '#09090b',
+    icons: [
+      {
+        src: '/icon-192.png?v=2',
+        sizes: '192x192',
+        type: 'image/png',
+        purpose: 'any'
+      },
+      {
+        src: '/icon-512.png?v=2',
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'any maskable'
+      }
+    ]
+  });
+});
+
+app.get('/api/posts', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ posts });
+});
+
+app.post('/api/posts', (req, res) => {
+  const providedPass = String(req.headers['x-panel-pass'] || '');
+  if (!providedPass || providedPass !== PANEL_PASS) {
+    return res.status(401).json({ error: 'Invalid password.' });
+  }
+
+  const title = String(req.body.title || '').trim();
+  const caption = String(req.body.caption || '').trim();
+  const tag = String(req.body.tag || 'Hindi Dubbed').trim() || 'Hindi Dubbed';
+  const creator = String(req.body.creator || 'mazaoriginals').trim() || 'mazaoriginals';
+  const videoUrl = String(req.body.videoUrl || '').trim();
+
+  if (!title && !caption && !videoUrl) {
+    return res.status(400).json({ error: 'Please select a video or enter details.' });
+  }
+
+  if (videoUrl.length > 45000000) {
+    return res.status(413).json({
+      error: 'Video too large for free server memory. Use a smaller short clip (under ~5-6 MB).'
+    });
+  }
+
+  const newPost = {
+    id: String(Date.now()) + '_' + Math.random().toString(36).slice(2, 7),
+    creator,
+    tag,
+    title: title || 'New Reel',
+    caption,
+    videoUrl,
+    likes: 0,
+    comments: [],
+    createdAt: new Date().toISOString()
+  };
+
+  posts.unshift(newPost);
+  return res.status(201).json({ post: newPost, posts });
+});
+
+app.post('/api/posts/:id/like', (req, res) => {
+  const post = findPostById(req.params.id);
+  if (!post) {
+    return res.status(404).json({ error: 'Post not found.' });
+  }
+  post.likes = Number(post.likes || 0) + 1;
+  return res.json({ ok: true, id: post.id, likes: post.likes, posts });
+});
+
+app.post('/api/posts/:id/comment', (req, res) => {
+  const post = findPostById(req.params.id);
+  if (!post) {
+    return res.status(404).json({ error: 'Post not found.' });
+  }
+  const text = String(req.body.text || '').trim();
+  if (!text) {
+    return res.status(400).json({ error: 'Comment cannot be empty.' });
+  }
+  post.comments = Array.isArray(post.comments) ? post.comments : [];
+  post.comments.push({ id: String(Date.now()) + '_' + Math.random().toString(36).slice(2, 6), text });
+  return res.status(201).json({ ok: true, id: post.id, comments: post.comments, posts });
+});
+
+app.delete('/api/posts/:id', (req, res) => {
+  const providedPass = String(req.headers['x-panel-pass'] || '');
+  if (!providedPass || providedPass !== PANEL_PASS) {
+    return res.status(401).json({ error: 'Only admin can delete videos.' });
+  }
+
+  const target = String(req.params.id || '').trim();
+  posts = posts.filter((item) => String(item.id).trim() !== target);
+  return res.json({ ok: true, posts });
+});
+
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({
+      error: 'File payload too large for free server. Choose a smaller video.'
+    });
+  }
+  return res.status(500).json({ error: 'Server error while processing request.' });
+});
+
+app.get('/', (req, res) => {
+  const initialPostsJson = JSON.stringify(posts).replace(/</g, '\\u003c');
+
+  res.status(200).send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Maza App</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=2" />
+  <meta name="theme-color" content="#09090b" />
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #09090b;
+      color: #fff;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      overflow: hidden;
+    }
+    .app-shell {
+      position: relative;
+      width: 100%;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      background: #09090b;
+    }
+    .splash-screen {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: #09090b;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      text-align: center;
+      transition: opacity 0.25s ease;
+    }
+    .splash-screen.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .splash-logo {
+      width: 96px;
+      height: 96px;
+      border-radius: 24px;
+      box-shadow: 0 10px 30px rgba(245, 158, 11, 0.28);
+      margin-bottom: 14px;
+    }
+    .splash-title {
+      font-size: 1.25rem;
+      font-weight: 800;
+      letter-spacing: 0.4px;
+      color: #facc15;
+      margin-bottom: 6px;
+    }
+    .splash-sub {
+      font-size: 0.85rem;
+      color: #a1a1aa;
+      max-width: 260px;
+      line-height: 1.4;
+    }
+    .feed-stage {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      overflow-y: auto;
+      scroll-snap-type: y mandatory;
+      background: #09090b;
+    }
+    .reel-slide {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      scroll-snap-align: start;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background: #09090b;
+    }
+    .reel-slide video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      background: #09090b;
+    }
+    .placeholder-scene {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      text-align: center;
+      background: #09090b;
+    }
+    .placeholder-box {
+      background: #18181b;
+      border: 1px solid #27272a;
+      border-radius: 16px;
+      padding: 20px;
+      max-width: 340px;
+    }
+    .right-rail {
+      position: absolute;
+      right: 14px;
+      bottom: 84px;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+    }
+    .rail-btn {
+      background: transparent;
+      border: none;
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      padding: 0;
+      text-shadow: 0 2px 6px rgba(0, 0, 0, 0.7);
+    }
+    .rail-count {
+      font-size: 0.86rem;
+      font-weight: 700;
+      line-height: 1.1;
+    }
+    .rail-label {
+      font-size: 0.86rem;
+      font-weight: 600;
+      line-height: 1.1;
+    }
+    .bottom-meta {
+      position: absolute;
+      left: 14px;
+      right: 72px;
+      bottom: 14px;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+      text-shadow: 0 2px 6px rgba(0, 0, 0, 0.75);
+    }
+    .meta-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .creator-name {
+      font-size: 1.05rem;
+      font-weight: 800;
+      color: #fff;
+    }
+    .dub-badge {
+      background: #eab308;
+      color: #111827;
+      font-size: 0.78rem;
+      font-weight: 800;
+      padding: 2px 8px;
+      border-radius: 5px;
+    }
+    .time-readout {
+      font-size: 0.88rem;
+      color: #f3f4f6;
+      font-weight: 600;
+    }
+    .bottom-nav {
+      height: 62px;
+      background: #09090b;
+      border-top: 1px solid #1f2229;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      align-items: center;
+      z-index: 35;
+    }
+    .nav-item {
+      background: transparent;
+      border: none;
+      color: #d4d4d8;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 6px 0;
+    }
+    .nav-item.active {
+      color: #fff;
+      font-weight: 700;
+    }
+
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(0, 0, 0, 0.62);
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .share-modal-card, .panel-modal-card {
+      width: 100%;
+      max-width: 390px;
+      max-height: 88dvh;
+      overflow-y: auto;
+      background: #1c1d20;
+      border: 1px solid #2b2d32;
+      border-radius: 16px;
+      padding: 20px 16px 16px;
+      box-shadow: 0 20px 45px rgba(0, 0, 0, 0.65);
+    }
+    .modal-title {
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: #fff;
+      margin: 0 0 14px 2px;
+    }
+    .share-two-col {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .share-option-btn {
+      background: #25262a;
+      border: 1px solid #303238;
+      border-radius: 10px;
+      padding: 14px 10px;
+      color: #fff;
+      font-size: 0.88rem;
+      font-weight: 700;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      cursor: pointer;
+    }
+    .share-full-btn {
+      width: 100%;
+      background: #25262a;
+      border: 1px solid #303238;
+      border-radius: 10px;
+      padding: 14px 10px;
+      color: #fff;
+      font-size: 0.88rem;
+      font-weight: 700;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      cursor: pointer;
+      margin-bottom: 10px;
+    }
+    .dark-input, .dark-textarea {
+      width: 100%;
+      background: #242529;
+      border: 1px solid #34363c;
+      border-radius: 9px;
+      padding: 12px;
+      color: #fff;
+      font-size: 0.9rem;
+      margin-bottom: 11px;
+      outline: none;
+    }
+    .unlock-btn {
+      width: 100%;
+      background: #f5b800;
+      color: #111827;
+      border: none;
+      border-radius: 9px;
+      padding: 12px 14px;
+      font-size: 0.92rem;
+      font-weight: 700;
+      cursor: pointer;
+      margin-bottom: 10px;
+    }
+    .dark-close-btn {
+      width: 100%;
+      background: #242529;
+      color: #fff;
+      border: 1px solid #34363c;
+      border-radius: 9px;
+      padding: 12px 14px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .admin-upload-area {
+      display: none;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid #2d3037;
+    }
+    .admin-upload-area.unlocked {
+      display: block;
+    }
+    .pick-file-btn {
+      display: block;
+      width: 100%;
+      text-align: center;
+      background: #242529;
+      border: 1px dashed #60a5fa;
+      color: #93c5fd;
+      border-radius: 9px;
+      padding: 10px;
+      font-size: 0.86rem;
+      font-weight: 700;
+      cursor: pointer;
+      margin-bottom: 8px;
+    }
+    .upload-submit-btn {
+      width: 100%;
+      background: #16a34a;
+      color: #fff;
+      border: none;
+      border-radius: 9px;
+      padding: 11px;
+      font-size: 0.9rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .upload-submit-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .uploaded-list-box {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid #2d3037;
+    }
+    .uploaded-item {
+      background: #242529;
+      border: 1px solid #32343a;
+      border-radius: 10px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .uploaded-title {
+      font-size: 0.9rem;
+      font-weight: 700;
+      margin-bottom: 6px;
+      word-break: break-word;
+    }
+    .uploaded-del-btn {
+      width: 100%;
+      background: #dc2626;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.84rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .status-line {
+      font-size: 0.82rem;
+      color: #93c5fd;
+      margin-top: 6px;
+      min-height: 18px;
+      word-break: break-word;
+    }
+    .comment-box {
+      background: #242529;
+      border: 1px solid #32343a;
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin-bottom: 8px;
+      font-size: 0.86rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="splash-screen" id="splashScreen">
+    <img class="splash-logo" src="/icon-192.png?v=2" alt="Maza App Logo" />
+    <div class="splash-title">Maza App</div>
+    <div class="splash-sub" id="splashStatus">Loading reels...</div>
+  </div>
+
+  <div class="app-shell">
+    <div class="feed-stage" id="feedStage"></div>
+
+    <nav class="bottom-nav">
+      <button class="nav-item" id="navHomeBtn" type="button">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5z"/>
+        </svg>
+        <span>Home</span>
+      </button>
+
+      <button class="nav-item active" id="navReelsBtn" type="button">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="3" width="18" height="18" rx="4"/>
+          <polygon points="10,8.5 16,12 10,15.5" fill="currentColor"/>
+        </svg>
+        <span>Reels</span>
+      </button>
+
+      <button class="nav-item" id="navPanelBtn" type="button">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="8" r="4"/>
+          <path d="M4 20c0-3.3 3.6-6 8-6s8 2.7 8 6"/>
+        </svg>
+        <span>Panel Menu</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Share Modal -->
+  <div class="modal-backdrop" id="shareModal">
+    <div class="share-modal-card">
+      <div class="modal-title">Share</div>
+
+      <div class="share-two-col">
+        <button class="share-option-btn" type="button" data-share="whatsapp">
+          <svg width="28" height="28" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="12" fill="#25D366"/>
+            <path fill="#fff" d="M17.2 6.8A7.2 7.2 0 0 0 5.6 15.4L4.6 19.4l4.1-1.1a7.2 7.2 0 0 0 8.5-11.5zm-5.2 11.1a5.9 5.9 0 0 1-3-.8l-.2-.1-2.4.6.6-2.3-.1-.2a5.9 5.9 0 1 1 5.1 2.9zm3.2-4.4c-.2-.1-1-.5-1.2-.6-.2-.1-.3-.1-.4.1-.1.2-.5.6-.6.7-.1.1-.2.1-.4 0a4.8 4.8 0 0 1-1.4-.9 5.3 5.3 0 0 1-1-1.2c-.1-.2 0-.3.1-.4l.3-.3.2-.3c.1-.1.1-.2 0-.4-.1-.1-.4-1-.6-1.4-.1-.3-.3-.3-.4-.3h-.4c-.1 0-.4.1-.6.3-.2.2-.8.8-.8 1.9s.8 2.2.9 2.3c.1.1 1.6 2.5 3.9 3.4.5.2 1 .4 1.3.5.6.2 1.1.1 1.5.1.5-.1 1.4-.6 1.6-1.1.2-.6.2-1.1.1-1.2-.1-.1-.2-.1-.4-.2z"/>
+          </svg>
+          <span>WhatsApp</span>
+        </button>
+
+        <button class="share-option-btn" type="button" data-share="messenger">
+          <svg width="28" height="28" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="12" fill="#0084FF"/>
+            <path fill="#fff" d="M12 5.5c-3.7 0-6.5 2.7-6.5 6.2 0 2 1 3.8 2.5 5v2.3l2.3-1.3c.6.2 1.1.3 1.7.3 3.7 0 6.5-2.7 6.5-6.2S15.7 5.5 12 5.5zm.7 8.4l-1.7-1.8-3.3 1.8 3.6-3.8 1.7 1.8 3.3-1.8-3.6 3.8z"/>
+          </svg>
+          <span>Messenger</span>
+        </button>
+      </div>
+
+      <div class="share-two-col">
+        <button class="share-option-btn" type="button" data-share="instagram">
+          <svg width="28" height="28" viewBox="0 0 24 24">
+            <defs>
+              <linearGradient id="igGrad" x1="0" y1="1" x2="1" y2="0">
+                <stop offset="0%" stop-color="#f58529"/>
+                <stop offset="50%" stop-color="#dd2a7b"/>
+                <stop offset="100%" stop-color="#8134af"/>
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="20" height="20" rx="6" fill="url(#igGrad)"/>
+            <circle cx="12" cy="12" r="4.2" fill="none" stroke="#fff" stroke-width="2"/>
+            <circle cx="17.2" cy="6.8" r="1.3" fill="#fff"/>
+          </svg>
+          <span>Instagram</span>
+        </button>
+
+        <button class="share-option-btn" type="button" data-share="facebook">
+          <svg width="28" height="28" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="12" fill="#1877F2"/>
+            <path fill="#fff" d="M13.6 18.5v-5.9h2l.3-2.3h-2.3V8.8c0-.7.2-1.1 1.2-1.1h1.2V5.6c-.2 0-.9-.1-1.8-.1-1.8 0-3 1.1-3 3.1v1.7H8v2.3h2v5.9h3.6z"/>
+          </svg>
+          <span>Facebook</span>
+        </button>
+      </div>
+
+      <button class="share-full-btn" type="button" data-share="tiktok">
+        <svg width="26" height="26" viewBox="0 0 24 24">
+          <path fill="#25F4EE" d="M16.6 5.4a4.2 4.2 0 0 0 2.6 1.1v2.6a6.8 6.8 0 0 1-2.6-.6v5.2a5.4 5.4 0 1 1-5.4-5.4c.3 0 .6 0 .9.1v2.7a2.8 2.8 0 1 0 1.9 2.7V4h2.7z"/>
+          <path fill="#FE2C55" d="M15.8 4.6a4.2 4.2 0 0 0 2.6 1.1v2.6a6.8 6.8 0 0 1-2.6-.6v5.2a5.4 5.4 0 1 1-5.4-5.4c.3 0 .6 0 .9.1v2.7a2.8 2.8 0 1 0 1.9 2.7V3.2h2.7z"/>
+          <path fill="#fff" d="M16.2 5a4.2 4.2 0 0 0 2.6 1.1v2.6a6.8 6.8 0 0 1-2.6-.6v5.2a5.4 5.4 0 1 1-5.4-5.4c.3 0 .6 0 .9.1v2.7a2.8 2.8 0 1 0 1.9 2.7V3.6h2.7z"/>
+        </svg>
+        <span>TikTok</span>
+      </button>
+
+      <button class="dark-close-btn" id="closeShareModalBtn" type="button">Close</button>
+    </div>
+  </div>
+
+  <!-- Panel Menu Modal -->
+  <div class="modal-backdrop" id="panelModal">
+    <div class="panel-modal-card">
+      <div class="modal-title">Panel Menu</div>
+      <input class="dark-input" type="password" id="panelPassInput" placeholder="Enter Password" autocomplete="off" />
+      <button class="unlock-btn" id="unlockPanelBtn" type="button">Unlock</button>
+      <button class="dark-close-btn" id="closePanelModalBtn" type="button">Close</button>
+      <div class="status-line" id="panelAuthStatus"></div>
+
+      <div class="admin-upload-area" id="adminUploadArea">
+        <input class="dark-input" type="text" id="creatorInput" placeholder="Creator (e.g. mazaoriginals)" />
+        <input class="dark-input" type="text" id="tagInput" placeholder="Badge (e.g. Hindi Dubbed)" />
+        <input class="dark-input" type="text" id="titleInput" placeholder="Title / Part (e.g. Part 1, Part 2)" />
+        <textarea class="dark-textarea" id="captionInput" rows="2" placeholder="Description..."></textarea>
+        <label class="pick-file-btn" for="galleryVideoInput">Choose Video from Gallery</label>
+        <input type="file" id="galleryVideoInput" accept="video/*" style="display:none;" />
+        <div class="status-line" id="pickedVideoText">No video selected</div>
+        <button class="upload-submit-btn" id="uploadReelBtn" type="button">Upload Video</button>
+        <div class="status-line" id="uploadStatusText"></div>
+
+        <div class="uploaded-list-box">
+          <div class="modal-title" style="font-size:0.95rem;">Uploaded Videos (Admin Only)</div>
+          <div id="uploadedVideosList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Comments Modal -->
+  <div class="modal-backdrop" id="commentModal">
+    <div class="panel-modal-card">
+      <div class="modal-title">Comments</div>
+      <div id="commentsContainer"></div>
+      <input class="dark-input" type="text" id="newCommentInput" placeholder="Write a comment..." />
+      <button class="unlock-btn" id="postCommentBtn" type="button">Post Comment</button>
+      <button class="dark-close-btn" id="closeCommentModalBtn" type="button">Close</button>
+    </div>
+  </div>
+
+  <script>
+    let posts = ${initialPostsJson};
+    let currentIndex = 0;
+    let panelUnlocked = false;
+    let verifiedAdminPass = '';
+    let activeSharePostId = null;
+    let activeCommentPostId = null;
+    let pickedVideoBase64 = '';
+    let pickedVideoName = '';
+    let fallbackNextTimer = null;
+
+    const splashScreen = document.getElementById('splashScreen');
+    const splashStatus = document.getElementById('splashStatus');
+    const feedStage = document.getElementById('feedStage');
+    const shareModal = document.getElementById('shareModal');
+    const panelModal = document.getElementById('panelModal');
+    const commentModal = document.getElementById('commentModal');
+    const navHomeBtn = document.getElementById('navHomeBtn');
+    const navReelsBtn = document.getElementById('navReelsBtn');
+    const navPanelBtn = document.getElementById('navPanelBtn');
+
+    function hideSplash() {
+      if (splashScreen && !splashScreen.classList.contains('hidden')) {
+        splashScreen.classList.add('hidden');
+      }
+    }
+
+    function esc(str) {
+      const div = document.createElement('div');
+      div.textContent = str == null ? '' : String(str);
+      return div.innerHTML;
+    }
+
+    function safeSrc(url) {
+      const val = String(url || '').trim();
+      if (val.startsWith('data:video/') || val.startsWith('https://') || val.startsWith('http://')) {
+        return val;
+      }
+      return '';
+    }
+
+    function fmtTime(sec) {
+      const s = Math.max(0, Math.floor(Number(sec) || 0));
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      return String(m).padStart(2, '0') + ':' + String(rem).padStart(2, '0');
+    }
+
+    function getPostById(id) {
+      const target = String(id == null ? '' : id).trim();
+      if (!target) return null;
+      return posts.find((p) => String(p.id).trim() === target) || null;
+    }
+
+    function playActiveVideoWithSound() {
+      if (fallbackNextTimer) {
+        clearTimeout(fallbackNextTimer);
+        fallbackNextTimer = null;
+      }
+
+      const vids = feedStage.querySelectorAll('video');
+      vids.forEach((v, i) => {
+        v.muted = false;
+        v.volume = 1;
+        if (i === currentIndex) {
+          v.play().catch(() => {});
+        } else {
+          v.pause();
+        }
+      });
+
+      const currentPost = posts[currentIndex];
+      if (currentPost && !safeSrc(currentPost.videoUrl) && posts.length > 1) {
+        fallbackNextTimer = setTimeout(() => {
+          goToSlide(currentIndex + 1);
+        }, 6000);
+      }
+    }
+
+    document.addEventListener('pointerdown', () => {
+      const activePost = posts[currentIndex];
+      const activeVid = activePost ? document.getElementById('vid-' + activePost.id) : null;
+      if (activeVid) {
+        activeVid.muted = false;
+        activeVid.volume = 1;
+        activeVid.play().catch(() => {});
+      }
+    }, { passive: true });
+
+    function renderUploadedList() {
+      const box = document.getElementById('uploadedVideosList');
+      if (!box) return;
+      if (!panelUnlocked || !verifiedAdminPass) {
+        box.innerHTML = '';
+        return;
+      }
+      if (!posts.length) {
+        box.innerHTML = '<div class="comment-box">No videos uploaded yet.</div>';
+        return;
+      }
+      box.innerHTML = posts
+        .map((item) => (
+          '<div class="uploaded-item">' +
+            '<div class="uploaded-title">' + esc(item.title || 'Untitled Video') + ' (' + esc(item.tag || 'Hindi Dubbed') + ')</div>' +
+            '<button class="uploaded-del-btn" type="button" data-action="delete" data-post-id="' + esc(item.id) + '">Delete Video</button>' +
+          '</div>'
+        ))
+        .join('');
+    }
+
+    function renderSlides() {
+      if (!posts.length) {
+        feedStage.innerHTML = '<div class="reel-slide"><div class="placeholder-box"><h3>No Reels</h3><p>Watch-only mode for users. Admin can upload in Panel Menu.</p></div></div>';
+        renderUploadedList();
+        return;
+      }
+
+      if (currentIndex >= posts.length) currentIndex = 0;
+
+      feedStage.innerHTML = posts
+        .map((item, idx) => {
+          const src = safeSrc(item.videoUrl);
+          const cCount = Array.isArray(item.comments) ? item.comments.length : 0;
+
+          return (
+            '<div class="reel-slide" data-index="' + idx + '">' +
+              (src
+                ? '<video id="vid-' + esc(item.id) + '" src="' + src + '" playsinline preload="metadata"></video>'
+                : '<div class="placeholder-scene"><div class="placeholder-box"><img src="/icon-192.png?v=2" alt="Maza" style="width:56px;height:56px;border-radius:14px;margin-bottom:10px;" /><h3>' + esc(item.title) + '</h3><p>' + esc(item.caption || '') + '</p></div></div>') +
+
+              '<div class="right-rail">' +
+                '<button class="rail-btn" type="button" data-action="like" data-post-id="' + esc(item.id) + '">' +
+                  '<svg width="32" height="32" viewBox="0 0 24 24" fill="#ffffff"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>' +
+                  '<span class="rail-count" id="like-count-' + esc(item.id) + '">' + Number(item.likes || 0) + '</span>' +
+                '</button>' +
+
+                '<button class="rail-btn" type="button" data-action="comment" data-post-id="' + esc(item.id) + '">' +
+                  '<svg width="30" height="30" viewBox="0 0 24 24" fill="#ffffff"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg>' +
+                  '<span class="rail-count" id="comment-count-' + esc(item.id) + '">' + cCount + '</span>' +
+                '</button>' +
+
+                '<button class="rail-btn" type="button" data-action="share" data-post-id="' + esc(item.id) + '">' +
+                  '<svg width="30" height="30" viewBox="0 0 24 24" fill="#ffffff"><path d="M13 5v-4l8 7-8 7v-4c-5 0-8.5 1.6-11 5 1-5 4-10 11-11z"/></svg>' +
+                  '<span class="rail-label">Share</span>' +
+                '</button>' +
+              '</div>' +
+
+              '<div class="bottom-meta">' +
+                '<div class="meta-line">' +
+                  '<span class="creator-name">' + esc(item.creator || 'mazaoriginals') + '</span>' +
+                  '<span class="dub-badge">' + esc(item.tag || 'Hindi Dubbed') + '</span>' +
+                '</div>' +
+                '<div class="time-readout" id="time-' + esc(item.id) + '">00:00 / 00:23</div>' +
+              '</div>' +
+            '</div>'
+          );
+        })
+        .join('');
+
+      posts.forEach((item, idx) => {
+        const vid = document.getElementById('vid-' + item.id);
+        const tEl = document.getElementById('time-' + item.id);
+        if (vid && tEl) {
+          vid.muted = false;
+          vid.volume = 1;
+          vid.addEventListener('timeupdate', () => {
+            const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 23;
+            tEl.textContent = fmtTime(vid.currentTime) + ' / ' + fmtTime(dur);
+          });
+          vid.addEventListener('loadedmetadata', () => {
+            const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 23;
+            tEl.textContent = '00:00 / ' + fmtTime(dur);
+          });
+          vid.addEventListener('ended', () => {
+            if (idx === currentIndex && posts.length > 1) {
+              goToSlide(currentIndex + 1);
+            } else {
+              vid.currentTime = 0;
+              vid.play().catch(() => {});
+            }
+          });
+        }
+      });
+
+      renderUploadedList();
+      playActiveVideoWithSound();
+    }
+
+    async function syncLatestPosts(showWakeMessage = false) {
+      if (showWakeMessage && splashStatus) {
+        splashStatus.textContent = 'Waking server & syncing videos...';
+      }
+      try {
+        const res = await fetch('/api/posts?_=' + Date.now(), { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.posts)) {
+            posts = data.posts;
+            renderSlides();
+          }
+        }
+      } catch (e) {
+      } finally {
+        hideSplash();
+      }
+    }
+
+    function goToSlide(idx) {
+      if (!posts.length) return;
+      currentIndex = ((idx % posts.length) + posts.length) % posts.length;
+      const slide = feedStage.querySelector('.reel-slide[data-index="' + currentIndex + '"]');
+      if (slide) {
+        slide.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      playActiveVideoWithSound();
+    }
+
+    feedStage.addEventListener('scroll', () => {
+      const h = feedStage.clientHeight || 1;
+      const idx = Math.round(feedStage.scrollTop / h);
+      if (idx !== currentIndex && idx >= 0 && idx < posts.length) {
+        currentIndex = idx;
+        playActiveVideoWithSound();
+      }
+    });
+
+    feedStage.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action][data-post-id]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-action');
+      const postId = btn.getAttribute('data-post-id');
+      if (action === 'like') likePost(postId);
+      if (action === 'comment') openComments(postId);
+      if (action === 'share') openShareModal(postId);
+    });
+
+    document.getElementById('uploadedVideosList').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action="delete"][data-post-id]');
+      if (!btn) return;
+      deleteVideoItem(btn.getAttribute('data-post-id'));
+    });
+
+    navHomeBtn.addEventListener('click', () => {
+      navHomeBtn.classList.add('active');
+      navReelsBtn.classList.remove('active');
+      goToSlide(0);
+      syncLatestPosts(false);
+    });
+
+    navReelsBtn.addEventListener('click', () => {
+      navReelsBtn.classList.add('active');
+      navHomeBtn.classList.remove('active');
+      goToSlide(currentIndex + 1);
+    });
+
+    navPanelBtn.addEventListener('click', () => {
+      document.getElementById('panelAuthStatus').textContent = '';
+      renderUploadedList();
+      panelModal.classList.add('open');
+    });
+
+    document.getElementById('closePanelModalBtn').addEventListener('click', () => {
+      panelModal.classList.remove('open');
+    });
+
+    document.getElementById('unlockPanelBtn').addEventListener('click', async () => {
+      const pass = document.getElementById('panelPassInput').value.trim();
+      const authStatus = document.getElementById('panelAuthStatus');
+      if (!pass) {
+        authStatus.textContent = 'Please enter password.';
+        return;
+      }
+      try {
+        const res = await fetch('/api/posts', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-panel-pass': pass
+          },
+          body: JSON.stringify({ title: '', caption: '', videoUrl: '' })
+        });
+        if (res.status === 401) {
+          panelUnlocked = false;
+          verifiedAdminPass = '';
+          document.getElementById('adminUploadArea').classList.remove('unlocked');
+          renderUploadedList();
+          authStatus.textContent = 'Wrong password. Users can only watch videos.';
+          return;
+        }
+        panelUnlocked = true;
+        verifiedAdminPass = pass;
+        document.getElementById('adminUploadArea').classList.add('unlocked');
+        authStatus.textContent = 'Unlocked!';
+        renderUploadedList();
+      } catch (err) {
+        authStatus.textContent = 'Connection error.';
+      }
+    });
+
+    document.getElementById('galleryVideoInput').addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) {
+        pickedVideoBase64 = '';
+        pickedVideoName = '';
+        document.getElementById('pickedVideoText').textContent = 'No video selected';
+        return;
+      }
+
+      const mb = (file.size / (1024 * 1024)).toFixed(1);
+      pickedVideoName = file.name;
+      document.getElementById('pickedVideoText').textContent = 'Selected: ' + file.name + ' (' + mb + ' MB)';
+
+      if (file.size > 8 * 1024 * 1024) {
+        document.getElementById('uploadStatusText').textContent = 'Note: ' + mb + ' MB clip may be slow or fail on free server memory.';
+      } else {
+        document.getElementById('uploadStatusText').textContent = 'Reading video...';
+      }
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        pickedVideoBase64 = String(reader.result || '');
+        document.getElementById('uploadStatusText').textContent = 'Ready to upload (' + mb + ' MB).';
+      };
+      reader.onerror = () => {
+        document.getElementById('uploadStatusText').textContent = 'Could not read video file.';
+      };
+      reader.readAsDataURL(file);
+    });
+
+    document.getElementById('uploadReelBtn').addEventListener('click', async () => {
+      const creator = document.getElementById('creatorInput').value.trim();
+      const tag = document.getElementById('tagInput').value.trim();
+      const title = document.getElementById('titleInput').value.trim();
+      const caption = document.getElementById('captionInput').value.trim();
+      const statusEl = document.getElementById('uploadStatusText');
+      const uploadBtn = document.getElementById('uploadReelBtn');
+
+      if (!panelUnlocked || !verifiedAdminPass) {
+        statusEl.textContent = 'Unlock panel first.';
+        return;
+      }
+
+      uploadBtn.disabled = true;
+      statusEl.textContent = 'Uploading...';
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
+
+      try {
+        const res = await fetch('/api/posts', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-panel-pass': verifiedAdminPass
+          },
+          body: JSON.stringify({
+            creator,
+            tag,
+            title: title || pickedVideoName,
+            caption,
+            videoUrl: pickedVideoBase64
+          })
+        });
+        clearTimeout(timeoutId);
+
+        const rawText = await res.text();
+        let data = {};
+        try {
+          data = JSON.parse(rawText);
+        } catch (parseErr) {
+          statusEl.textContent = 'Failed (HTTP ' + res.status + '). Video is too large for free server.';
+          uploadBtn.disabled = false;
+          return;
+        }
+
+        if (!res.ok) {
+          statusEl.textContent = (data.error || 'Upload failed') + ' (HTTP ' + res.status + ')';
+          uploadBtn.disabled = false;
+          return;
+        }
+
+        if (Array.isArray(data.posts)) {
+          posts = data.posts;
+        } else if (data.post) {
+          posts.unshift(data.post);
+        }
+
+        currentIndex = 0;
+        pickedVideoBase64 = '';
+        pickedVideoName = '';
+        document.getElementById('galleryVideoInput').value = '';
+        document.getElementById('titleInput').value = '';
+        document.getElementById('captionInput').value = '';
+        document.getElementById('pickedVideoText').textContent = 'No video selected';
+        statusEl.textContent = 'Uploaded! Showing immediately.';
+        uploadBtn.disabled = false;
+        renderSlides();
+        feedStage.scrollTop = 0;
+        panelModal.classList.remove('open');
+      } catch (err) {
+        clearTimeout(timeoutId);
+        uploadBtn.disabled = false;
+        if (err && err.name === 'AbortError') {
+          statusEl.textContent = 'Timed out after 30s. Try a smaller short video clip.';
+        } else {
+          statusEl.textContent = 'Upload error: ' + (err && err.message ? err.message : 'Network/memory limit');
+        }
+      }
+    });
+
+    function openShareModal(id) {
+      const target = getPostById(id);
+      activeSharePostId = target ? target.id : id;
+      shareModal.classList.add('open');
+    }
+
+    document.getElementById('closeShareModalBtn').addEventListener('click', () => {
+      activeSharePostId = null;
+      shareModal.classList.remove('open');
+    });
+
+    shareModal.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-share]');
+      if (!btn) return;
+      doShare(btn.getAttribute('data-share'));
+    });
+
+    function doShare(platform) {
+      const post = getPostById(activeSharePostId);
+      const url = window.location.href;
+      const text = post ? (post.title + ' - ' + url) : url;
+      const encText = encodeURIComponent(text);
+      const encUrl = encodeURIComponent(url);
+
+      if (platform === 'whatsapp') {
+        window.open('https://wa.me/?text=' + encText, '_blank', 'noopener');
+      } else if (platform === 'messenger') {
+        window.open('https://www.facebook.com/sharer/sharer.php?u=' + encUrl, '_blank', 'noopener');
+      } else if (platform === 'facebook') {
+        window.open('https://www.facebook.com/sharer/sharer.php?u=' + encUrl + '&quote=' + encText, '_blank', 'noopener');
+      } else if (platform === 'instagram') {
+        if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+        window.open('https://www.instagram.com/', '_blank', 'noopener');
+      } else if (platform === 'tiktok') {
+        if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+        window.open('https://www.tiktok.com/', '_blank', 'noopener');
+      }
+
+      activeSharePostId = null;
+      shareModal.classList.remove('open');
+    }
+
+    async function likePost(id) {
+      const target = getPostById(id);
+      const postId = target ? target.id : id;
+      if (target) {
+        target.likes = Number(target.likes || 0) + 1;
+        const countEl = document.getElementById('like-count-' + target.id);
+        if (countEl) countEl.textContent = String(target.likes);
+      }
+
+      try {
+        const res = await fetch('/api/posts/' + encodeURIComponent(String(postId)) + '/like', { method: 'POST' });
+        const data = await res.json();
+        if (res.ok && Array.isArray(data.posts)) {
+          posts = data.posts;
+          const updated = getPostById(postId);
+          const countEl = updated ? document.getElementById('like-count-' + updated.id) : null;
+          if (updated && countEl) countEl.textContent = String(updated.likes);
+        }
+      } catch (e) {}
+    }
+
+    function openComments(id) {
+      const post = getPostById(id);
+      activeCommentPostId = post ? post.id : id;
+      const list = Array.isArray(post && post.comments) ? post.comments : [];
+      document.getElementById('commentsContainer').innerHTML = list.length
+        ? list.map((c) => '<div class="comment-box">' + esc(c.text) + '</div>').join('')
+        : '<div class="comment-box">No comments yet.</div>';
+      commentModal.classList.add('open');
+    }
+
+    document.getElementById('closeCommentModalBtn').addEventListener('click', () => {
+      commentModal.classList.remove('open');
+    });
+
+    document.getElementById('postCommentBtn').addEventListener('click', async () => {
+      const input = document.getElementById('newCommentInput');
+      const text = input.value.trim();
+      if (!text || !activeCommentPostId) return;
+      try {
+        const res = await fetch('/api/posts/' + encodeURIComponent(String(activeCommentPostId)) + '/comment', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text })
+        });
+        const data = await res.json();
+        if (res.ok && Array.isArray(data.posts)) {
+          posts = data.posts;
+          input.value = '';
+          openComments(activeCommentPostId);
+          const updated = getPostById(activeCommentPostId);
+          const countEl = updated ? document.getElementById('comment-count-' + updated.id) : null;
+          if (updated && countEl) {
+            countEl.textContent = String(Array.isArray(updated.comments) ? updated.comments.length : 0);
+          }
+          renderUploadedList();
+        }
+      } catch (e) {}
+    });
+
+    async function deleteVideoItem(id) {
+      if (!panelUnlocked || !verifiedAdminPass) {
+        panelModal.classList.add('open');
+        document.getElementById('panelAuthStatus').textContent = 'Admin password required to delete videos.';
+        return;
+      }
+      const target = getPostById(id);
+      const postId = target ? target.id : id;
+      try {
+        const res = await fetch('/api/posts/' + encodeURIComponent(String(postId)), {
+          method: 'DELETE',
+          headers: { 'x-panel-pass': verifiedAdminPass }
+        });
+        const data = await res.json();
+        if (res.ok && Array.isArray(data.posts)) {
+          posts = data.posts;
+          if (currentIndex >= posts.length) {
+            currentIndex = Math.max(0, posts.length - 1);
+          }
+          document.getElementById('panelAuthStatus').textContent = 'Video deleted.';
+          renderSlides();
+          feedStage.scrollTop = currentIndex * (feedStage.clientHeight || 1);
+        } else {
+          document.getElementById('panelAuthStatus').textContent = data.error || 'Could not delete video.';
+        }
+      } catch (e) {
+        document.getElementById('panelAuthStatus').textContent = 'Delete error.';
+      }
+    }
+
+    renderSlides();
+    syncLatestPosts(true);
+  </script>
+</body>
+</html>`);
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log('Maza App server running on port ' + PORT);
+});
